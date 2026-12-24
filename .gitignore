@@ -14,11 +14,6 @@
 .env.*
 !.env.example
 
-# Home directory dotfiles / unrelated tool folders
-.*
-!.gitignore
-!.env.example
-
 # OS / editor artifacts
 *.swp
 *.swo
