@@ -3,6 +3,7 @@ pub mod db;
 pub mod errors;
 pub mod models;
 pub mod routes;
+pub mod seed;
 
 use axum::Router;
 use axum::http::HeaderValue;

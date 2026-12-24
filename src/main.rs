@@ -31,6 +31,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let pool = init_pool(&config.database_url).await?;
+    let report = ai_pulse::seed::seed_entries(&pool).await?;
+    tracing::info!(
+        inserted = report.inserted,
+        skipped = report.skipped,
+        "seed check complete (new entries saved as drafts)"
+    );
 
     if config.admin_enabled() {
         tracing::info!("admin authentication enabled (Argon2id)");
