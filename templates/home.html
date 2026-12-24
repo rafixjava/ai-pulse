@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+
+{% block content %}
+<section class="hero">
+  <p class="eyebrow">Verified AI Progress &amp; Policy Observatory</p>
+  <h1>Tracking real AI milestones, laws, and model releases.</h1>
+  <p class="hero-lead">
+    Every published record on AI Pulse links to an opened primary source.
+    Unverified items stay hidden as drafts until reviewed and approved,
+    and every chart counts real records rather than estimated progress scores.
+  </p>
+  <p class="meta-bar">
+    <span>
+      Last updated:
+      {% match last_updated %}
+        {% when Some with (date) %}
+          <time datetime="{{ date }}">{{ date }}</time>
+        {% when None %}
+          <strong>No published entries yet</strong>
+      {% endmatch %}
+    </span>
+    <span class="meta-sep" aria-hidden="true">·</span>
+    <span>Published records: <strong class="num">{{ published_count }}</strong></span>
+  </p>
+</section>
+
+<section class="metrics-strip" aria-label="Tracker overview">
+  <div class="metric-item">
+    <span class="metric-value num">{{ published_count }}</span>
+    <span class="metric-label">Published entries</span>
+  </div>
+  <div class="metric-item">
+    <span class="metric-value num">{{ sectors.len() }}</span>
+    <span class="metric-label">Sectors tracked</span>
+  </div>
+  <div class="metric-item">
+    <span class="metric-value num">{{ policy_statuses.len() }}</span>
+    <span class="metric-label">Policy statuses</span>
+  </div>
+  <div class="metric-item">
+    <span class="metric-value">SQLite + FTS5</span>
+    <span class="metric-label">Local search &amp; storage</span>
+  </div>
+</section>
+
+<section class="content-section">
+  <div class="section-header">
+    <h2>Coverage taxonomy</h2>
+    <p class="section-sub">Foundation schema active — public sections roll out milestone by milestone.</p>
+  </div>
+
+  <div class="taxonomy-grid">
+    <article class="panel">
+      <h3>Sectors</h3>
+      <p class="panel-copy">Chronological timelines across eight application areas, strictly validated at the database layer.</p>
+      <ul class="tag-list">
+        {% for sector in sectors %}
+          <li class="tag">{{ sector.label() }}</li>
+        {% endfor %}
+      </ul>
+    </article>
+
+    <article class="panel">
+      <h3>Policy</h3>
+      <p class="panel-copy">
+        Government laws, decisions, strategies, and guidelines — filterable by country (including Bangladesh),
+        derived year from milestone date, and lifecycle status.
+      </p>
+      <ul class="tag-list">
+        {% for status in policy_statuses %}
+          <li class="tag tag-policy">{{ status.label() }}</li>
+        {% endfor %}
+      </ul>
+    </article>
+
+    <article class="panel">
+      <h3>Models</h3>
+      <p class="panel-copy">
+        Major AI model releases recording release date, company, model family, capabilities,
+        license, and verified source URL.
+      </p>
+      <p class="panel-note">Chart.js is vendored locally and ready for real-count charts.</p>
+    </article>
+  </div>
+</section>
+
+<section class="content-section">
+  <div class="empty-state">
+    <h2>No published entries yet</h2>
+    <p>
+      Milestone 1 establishes the database schema, validation rules, editorial design system,
+      and vendored Chart.js setup. Next up in Milestone 2: verified source-backed seed entries
+      saved as hidden drafts for your review and approval.
+    </p>
+  </div>
+</section>
+{% endblock %}
