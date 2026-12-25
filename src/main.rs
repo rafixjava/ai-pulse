@@ -34,8 +34,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = ai_pulse::seed::seed_entries(&pool).await?;
     tracing::info!(
         inserted = report.inserted,
+        updated = report.updated,
+        removed = report.removed,
         skipped = report.skipped,
-        "seed check complete (new entries saved as drafts)"
+        "seed check complete (new/updated entries saved as drafts)"
     );
 
     if config.admin_enabled() {

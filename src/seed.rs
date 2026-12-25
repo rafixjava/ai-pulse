@@ -7,8 +7,13 @@ use crate::models::{Category, PolicyStatus, Sector};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeedReport {
     pub inserted: usize,
+    pub updated: usize,
+    pub removed: usize,
     pub skipped: usize,
 }
+
+/// Retired seed slugs removed strictly when still unapproved drafts.
+const REMOVED_SEED_SLUGS: &[&str] = &["bangladesh-cyber-security-ordinance-2025"];
 
 struct SeedPolicy {
     country: &'static str,
@@ -40,49 +45,209 @@ struct SeedEntry {
     model: Option<SeedModel>,
 }
 
-/// Insert the verified seed dataset strictly as hidden drafts (`is_draft = 1`, `verified_at = NULL`).
+type ExistingEntryRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    i64,
+    Option<String>,
+);
+
+type ExistingPolicyRow = (String, Option<String>, String, Option<String>, Option<String>);
+type ExistingModelRow = (String, Option<String>, String, Option<String>, Option<String>);
+
+/// Insert or refresh the verified seed dataset strictly as hidden drafts (`is_draft = 1`, `verified_at = NULL`).
 ///
 /// Idempotency & safety:
-/// - Uses `INSERT OR IGNORE` keyed on the unique `slug` column.
-/// - Only inserts into `policy_details`, `model_details`, and `entries_fts` when a new row was inserted.
-/// - Never modifies or overwrites any existing draft or approved (`is_draft = 0`) entry.
+/// - New slugs are inserted with `is_draft = 1` and `verified_at = NULL`.
+/// - Existing unapproved drafts (`is_draft = 1 AND verified_at IS NULL`) are updated in place
+///   (along with `policy_details`, `model_details`, and `entries_fts`) only when their content differs.
+/// - Retired slugs in `REMOVED_SEED_SLUGS` are deleted strictly when `is_draft = 1 AND verified_at IS NULL`.
+/// - Approved entries (`is_draft = 0` or `verified_at IS NOT NULL`) are never modified or deleted.
 pub async fn seed_entries(pool: &SqlitePool) -> Result<SeedReport, sqlx::Error> {
     let entries = seed_dataset();
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut tx = pool.begin().await?;
 
     let mut inserted = 0usize;
+    let mut updated = 0usize;
+    let mut removed = 0usize;
     let mut skipped = 0usize;
+
+    for slug in REMOVED_SEED_SLUGS {
+        let existing: Option<(i64, i64, Option<String>)> =
+            sqlx::query_as("SELECT id, is_draft, verified_at FROM entries WHERE slug = ?")
+                .bind(slug)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        if let Some((entry_id, is_draft, verified_at)) = existing {
+            if is_draft == 1 && verified_at.is_none() {
+                sqlx::query("DELETE FROM entries_fts WHERE entry_id = ?")
+                    .bind(entry_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "DELETE FROM entries WHERE id = ? AND is_draft = 1 AND verified_at IS NULL",
+                )
+                .bind(entry_id)
+                .execute(&mut *tx)
+                .await?;
+                removed += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+    }
 
     for item in &entries {
         let sector_str = item.sector.map(Sector::as_str);
 
-        let res = sqlx::query(
-            "INSERT OR IGNORE INTO entries (
-                slug, title, summary, body, entry_date, category, sector,
-                source_url, source_name, is_draft, verified_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)",
+        let existing: Option<ExistingEntryRow> = sqlx::query_as(
+            "SELECT id, title, summary, body, entry_date, category, sector, source_url, source_name, is_draft, verified_at
+             FROM entries WHERE slug = ?",
         )
         .bind(item.slug)
-        .bind(item.title)
-        .bind(item.summary)
-        .bind(item.body)
-        .bind(item.entry_date)
-        .bind(item.category.as_str())
-        .bind(sector_str)
-        .bind(item.source_url)
-        .bind(item.source_name)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        if res.rows_affected() == 0 {
-            skipped += 1;
-            continue;
-        }
+        let (entry_id, is_new) = match existing {
+            None => {
+                let res = sqlx::query(
+                    "INSERT INTO entries (
+                        slug, title, summary, body, entry_date, category, sector,
+                        source_url, source_name, is_draft, verified_at, created_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)",
+                )
+                .bind(item.slug)
+                .bind(item.title)
+                .bind(item.summary)
+                .bind(item.body)
+                .bind(item.entry_date)
+                .bind(item.category.as_str())
+                .bind(sector_str)
+                .bind(item.source_url)
+                .bind(item.source_name)
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
 
-        let entry_id = res.last_insert_rowid();
+                (res.last_insert_rowid(), true)
+            }
+            Some((
+                id,
+                title,
+                summary,
+                body,
+                entry_date,
+                category,
+                sector,
+                source_url,
+                source_name,
+                is_draft,
+                verified_at,
+            )) => {
+                if is_draft != 1 || verified_at.is_some() {
+                    skipped += 1;
+                    continue;
+                }
+
+                let entry_changed = title != item.title
+                    || summary != item.summary
+                    || body.as_deref() != Some(item.body)
+                    || entry_date != item.entry_date
+                    || category != item.category.as_str()
+                    || sector.as_deref() != sector_str
+                    || source_url != item.source_url
+                    || source_name.as_deref() != Some(item.source_name);
+
+                let existing_policy: Option<ExistingPolicyRow> = sqlx::query_as(
+                    "SELECT country, country_code, status, instrument_type, issuing_body
+                     FROM policy_details WHERE entry_id = ?",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                let policy_changed = match (&existing_policy, &item.policy) {
+                    (None, None) => false,
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (Some(old), Some(new_p)) => {
+                        old.0 != new_p.country
+                            || old.1.as_deref() != Some(new_p.country_code)
+                            || old.2 != new_p.status.as_str()
+                            || old.3.as_deref() != Some(new_p.instrument_type)
+                            || old.4.as_deref() != Some(new_p.issuing_body)
+                    }
+                };
+
+                let existing_model: Option<ExistingModelRow> = sqlx::query_as(
+                    "SELECT company, model_family, capabilities, license, release_type
+                     FROM model_details WHERE entry_id = ?",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                let model_changed = match (&existing_model, &item.model) {
+                    (None, None) => false,
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (Some(old), Some(new_m)) => {
+                        old.0 != new_m.company
+                            || old.1.as_deref() != Some(new_m.model_family)
+                            || old.2 != new_m.capabilities
+                            || old.3.as_deref() != new_m.license
+                            || old.4.as_deref() != Some(new_m.release_type)
+                    }
+                };
+
+                if !entry_changed && !policy_changed && !model_changed {
+                    skipped += 1;
+                    continue;
+                }
+
+                sqlx::query(
+                    "UPDATE entries
+                     SET title = ?, summary = ?, body = ?, entry_date = ?, category = ?,
+                         sector = ?, source_url = ?, source_name = ?, updated_at = ?
+                     WHERE id = ? AND is_draft = 1 AND verified_at IS NULL",
+                )
+                .bind(item.title)
+                .bind(item.summary)
+                .bind(item.body)
+                .bind(item.entry_date)
+                .bind(item.category.as_str())
+                .bind(sector_str)
+                .bind(item.source_url)
+                .bind(item.source_name)
+                .bind(&now)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query("DELETE FROM policy_details WHERE entry_id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM model_details WHERE entry_id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM entries_fts WHERE entry_id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+
+                (id, false)
+            }
+        };
 
         let mut country_fts = "";
         let mut company_fts = "";
@@ -140,18 +305,27 @@ pub async fn seed_entries(pool: &SqlitePool) -> Result<SeedReport, sqlx::Error> 
         .execute(&mut *tx)
         .await?;
 
-        inserted += 1;
+        if is_new {
+            inserted += 1;
+        } else {
+            updated += 1;
+        }
     }
 
     tx.commit().await?;
 
-    Ok(SeedReport { inserted, skipped })
+    Ok(SeedReport {
+        inserted,
+        updated,
+        removed,
+        skipped,
+    })
 }
 
-/// Returns the 30 curated, primary-source seed entries (11 sectors, 10 policies, 9 models).
+/// Returns the 51 curated seed entries (21 sectors, 11 policies, 19 models).
 fn seed_dataset() -> Vec<SeedEntry> {
     vec![
-        // ── Sectors (11 entries across all 8 sectors) ─────────────────────────
+        // ── Sectors (21 entries across all 8 sectors) ─────────────────────────
         SeedEntry {
             slug: "who-lmm-health-ethics-guidance-2024",
             title: "WHO releases ethics and governance guidance for large multi-modal models in health",
@@ -295,8 +469,138 @@ fn seed_dataset() -> Vec<SeedEntry> {
             policy: None,
             model: None,
         },
+        SeedEntry {
+            slug: "fao-ai-agrifood-llm-2025",
+            title: "FAO details AI agrifood LLM initiative and smallholder advisory pilots",
+            summary: "The Food and Agriculture Organization highlighted plans to build a domain-specific LLM for agrifood and piloted AI advisory services with Digital Green in Ethiopia.",
+            body: "In a 2 April 2025 interview, FAO Office of Innovation Director Vincent Martin described integrating AI into FAO's digital agriculture strategy, upgrading the satellite-based Agricultural Stress Index System (ASIS) with AI, and developing a foundational agrifood LLM. He noted Digital Green pilots estimating advisory costs dropping from about $30 per farmer (traditional) and $3 (digital) toward $0.30 with AI.",
+            entry_date: "2025-04-02",
+            category: Category::Sector,
+            sector: Some(Sector::Agriculture),
+            source_url: "https://www.fao.org/newsroom/detail/ai-can-be-a-game-changing-solution-for-farmers--fao-innovation-chief/en",
+            source_name: "Food and Agriculture Organization (FAO)",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "deepmind-alphaevolve-2025",
+            title: "Google DeepMind introduces AlphaEvolve for algorithm discovery and optimization",
+            summary: "A Gemini-powered evolutionary coding agent combining LLMs with automated evaluators to discover algorithms in math, chip design, and data center scheduling.",
+            body: "Announced 14 May 2025, AlphaEvolve recovered on average 0.7% of Google's worldwide compute via Borg scheduling, contributed a verified Verilog optimization to an upcoming TPU, sped up a Gemini matrix-multiplication kernel by 23% (1% faster training), and found a 48-multiplication algorithm for 4x4 complex matrices improving on Strassen's 1969 algorithm.",
+            entry_date: "2025-05-14",
+            category: Category::Sector,
+            sector: Some(Sector::Science),
+            source_url: "https://deepmind.google/blog/alphaevolve-a-gemini-powered-coding-agent-for-designing-advanced-algorithms/",
+            source_name: "Google DeepMind",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "github-copilot-coding-agent-2025",
+            title: "GitHub introduces asynchronous Copilot coding agent powered by GitHub Actions",
+            summary: "Developers can assign GitHub issues directly to Copilot, which runs in a secure Actions environment and submits commits as draft pull requests.",
+            body: "Announced 19 May 2025 (updated 23 May 2025), the embedded coding agent supports Model Context Protocol (MCP) servers, vision inputs from issues, and branch/review guardrails requiring human approval before CI/CD workflows run. It launched for Copilot Enterprise and Copilot Pro+ customers alongside expanded IDE agent mode.",
+            entry_date: "2025-05-19",
+            category: Category::Sector,
+            sector: Some(Sector::Software),
+            source_url: "https://github.blog/news-insights/product-news/github-copilot-meet-the-new-coding-agent/",
+            source_name: "The GitHub Blog",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "deepmind-alphagenome-2025",
+            title: "Google DeepMind introduces AlphaGenome for regulatory DNA variant prediction",
+            summary: "A unifying DNA sequence model analyzing up to 1 million base-pairs at single-letter resolution to predict gene regulation effects of genetic variants.",
+            body: "Announced 25 June 2025 (preview via AlphaGenome API for non-commercial research; later published in Nature in January 2026). AlphaGenome outperformed external specialist models on 22 of 24 single-sequence evaluations and matched or exceeded them on 24 of 26 variant-effect evaluations, including novel RNA splice-junction modeling.",
+            entry_date: "2025-06-25",
+            category: Category::Sector,
+            sector: Some(Sector::Science),
+            source_url: "https://deepmind.google/blog/alphagenome-ai-for-better-understanding-the-genome/",
+            source_name: "Google DeepMind",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "unesco-higher-ed-ai-survey-2025",
+            title: "UNESCO global survey finds nearly two-thirds of higher education institutions have or are developing AI guidance",
+            summary: "Released during Digital Learning Week 2025, the survey of 400 UNESCO Chairs and UNITWIN Networks across 90 countries tracks rapid AI use alongside uneven readiness.",
+            body: "Published 2 September 2025, the survey found 9 in 10 respondents using AI tools professionally, 19% at institutions with a formal AI policy, and 42% developing guiding frameworks. One in four respondents reported ethical incidents including student overreliance, authorship disputes, or research bias.",
+            entry_date: "2025-09-02",
+            category: Category::Sector,
+            sector: Some(Sector::Education),
+            source_url: "https://www.unesco.org/en/articles/unesco-survey-two-thirds-higher-education-institutions-have-or-are-developing-guidance-ai-use",
+            source_name: "UNESCO",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "deepmind-gemini-robotics-1-5-2025",
+            title: "Google DeepMind introduces Gemini Robotics 1.5 and Gemini Robotics-ER 1.5",
+            summary: "Physical AI agent models that think before acting, transfer learned skills across different robot bodies, and call digital tools for multi-step tasks.",
+            body: "Announced 25 September 2025, Gemini Robotics-ER 1.5 orchestrates plans and calls tools (available via the Gemini API in Google AI Studio) while Gemini Robotics 1.5 translates instructions into motor commands with natural-language reasoning traces. DeepMind showed cross-embodiment transfer across ALOHA 2, Apptronik's Apollo, and bi-arm Franka robots alongside an upgraded ASIMOV safety benchmark.",
+            entry_date: "2025-09-25",
+            category: Category::Sector,
+            sector: Some(Sector::Robotics),
+            source_url: "https://deepmind.google/blog/gemini-robotics-15-brings-ai-agents-into-the-physical-world/",
+            source_name: "Google DeepMind",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "nato-act-ai-audacious-training-2026",
+            title: "NATO ACT deploys AI in Audacious Training workbench for Allied exercises",
+            summary: "As a 2026 Beacon Project, NATO Allied Command Transformation uses the NATO-Maven Smart System to assist exercise scenario generation and opposing-force planning.",
+            body: "Published 14 May 2026, NATO ACT reported collaboration between the Joint Warfare Centre and Joint Force Training Centre on the Exercise Content Creation Operations Hub and Opponent Operations Hub, following an initial AI-agent trial during LOYAL LEDA 2026 while keeping human review and operational judgment central.",
+            entry_date: "2026-05-14",
+            category: Category::Sector,
+            sector: Some(Sector::Defence),
+            source_url: "https://www.act.nato.int/article/ai-in-audacious-training/",
+            source_name: "NATO Allied Command Transformation",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "fda-genai-medical-devices-paper-2026",
+            title: "FDA issues discussion paper on regulating generative AI-enabled medical devices",
+            summary: "The U.S. FDA requested public comment on a two-axis risk framework, competency-based premarket evaluation, and postmarket monitoring for GenAI medical devices.",
+            body: "Issued 18 August 2026 by the FDA Digital Health Center of Excellence (docket FDA-2026-N-7874, comments due 19 October 2026). The paper covers non-clinical device benchmarking, clinical confirmation, foundation models, and agentic AI systems in regulated medical devices.",
+            entry_date: "2026-08-18",
+            category: Category::Sector,
+            sector: Some(Sector::Healthcare),
+            source_url: "https://www.fda.gov/news-events/press-announcements/fda-seeks-public-feedback-inform-regulatory-approach-generative-ai-enabled-medical-devices",
+            source_name: "U.S. Food and Drug Administration",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "boe-fca-ai-uk-financial-services-2026",
+            title: "Bank of England and FCA report 86% AI adoption and 80% AI agent deployment in UK finance",
+            summary: "The fourth joint survey of 196 regulated UK firms found AI adoption up from 75% in 2024 to 86% in 2026, with generative AI accounting for 56% of reported AI systems.",
+            body: "Published 26 October 2026, the survey found 80% of full-survey respondents had AI agents deployed (mostly decision support; only 2% with broad autonomy) and third-party implementations accounted for 39% of all AI systems and 53% of high-materiality systems. Top three cloud/compute providers accounted for 79% of reported relationships.",
+            entry_date: "2026-10-26",
+            category: Category::Sector,
+            sector: Some(Sector::Finance),
+            source_url: "https://www.bankofengland.co.uk/report/2026/artificial-intelligence-in-uk-financial-services-2026",
+            source_name: "Bank of England & FCA",
+            policy: None,
+            model: None,
+        },
+        SeedEntry {
+            slug: "who-europe-ai-health-roadmap-2026",
+            title: "WHO European Region adopts first Roadmap for action on AI in health (2026–2033)",
+            summary: "All 53 Member States across Europe and Central Asia unanimously adopted a regional roadmap covering AI governance, ethics, data infrastructure, and health workforce skills.",
+            body: "Adopted 29 October 2026 during the 76th session of the WHO Regional Committee for Europe, informed by a 2025 readiness assessment of 50 Member States. The roadmap aligns with the EU AI Act, EHDS, MDR, GDPR, and OECD policy checklist, and backs a new WHO office on AI.",
+            entry_date: "2026-10-29",
+            category: Category::Sector,
+            sector: Some(Sector::Healthcare),
+            source_url: "https://www.who.int/europe/news/item/29-10-2026-governments-across-europe-and-central-asia-unanimously-adopt-new-vision-for-ai-in-health-care",
+            source_name: "World Health Organization (Europe)",
+            policy: None,
+            model: None,
+        },
 
-        // ── Policies (10 entries across 6 jurisdictions & all 5 statuses) ─────
+        // ── Policies (11 entries across 6 jurisdictions & all 5 statuses) ─────
         SeedEntry {
             slug: "bangladesh-national-ai-strategy-2020",
             title: "National Strategy for Artificial Intelligence — Bangladesh (Draft)",
@@ -317,21 +621,21 @@ fn seed_dataset() -> Vec<SeedEntry> {
             model: None,
         },
         SeedEntry {
-            slug: "bangladesh-cyber-security-ordinance-2025",
-            title: "Bangladesh Cyber Security Ordinance, 2025 (Ordinance No. 25 of 2025)",
-            summary: "Promulgated on 21 May 2025 to replace the Cyber Security Act 2023; subsequently repealed by the Cyber Security Act, 2026 on 10 April 2026.",
-            body: "Enacted 21 May 2025 (Ordinance No. 25 of 2025) and later repealed by Act No. 81 of 2026 on 10 April 2026 (recorded entry_date reflects the repeal date per AI Pulse policy-date rules). The UNESCO/UNDP 2025 Bangladesh AI Readiness Assessment Report notes the 2025 Ordinance referenced machine learning, machine vision, and large language models in its digital device scope.",
-            entry_date: "2026-04-10",
+            slug: "bangladesh-national-ai-policy-2026-2030-draft-v2",
+            title: "National AI Policy Bangladesh 2026–2030 (Draft V2.0)",
+            summary: "Revised draft national AI policy published for consultation by Bangladesh's ICT Division proposing a risk-based framework for AI governance.",
+            body: "Date recorded as 2026-02-09 (Draft V2.0 publication noted by AIPolicyTracker, which states consultation closed 8 February 2026). Note: automated verification could NOT open the official Draft V2.0 PDF at aipolicy.gov.bd directly, so this entry MUST remain a draft until manually verified. The official ICT Division Draft V1.1 notice (published 2026-01-14) was opened directly at https://ictd.gov.bd/pages/notices/national-ai-policy-bangladesh-2026-2030-draft-v11-6966e23b8c8a196928d558b4.",
+            entry_date: "2026-02-09",
             category: Category::Policy,
             sector: None,
-            source_url: "http://bdlaws.minlaw.gov.bd/act-1538.html",
-            source_name: "Laws of Bangladesh (Ministry of Law)",
+            source_url: "https://aipolicy.gov.bd/docs/national-ai-policy-bangladesh-2026-2030-draft-v2.0.pdf",
+            source_name: "ICT Division, Government of Bangladesh",
             policy: Some(SeedPolicy {
                 country: "Bangladesh",
                 country_code: "BD",
-                status: PolicyStatus::Repealed,
-                instrument_type: "Ordinance",
-                issuing_body: "President of Bangladesh / Ministry of Law",
+                status: PolicyStatus::Proposed,
+                instrument_type: "National Policy (Draft)",
+                issuing_body: "ICT Division, Ministry of Posts, Telecommunications and Information Technology",
             }),
             model: None,
         },
@@ -394,7 +698,7 @@ fn seed_dataset() -> Vec<SeedEntry> {
         },
         SeedEntry {
             slug: "us-eo-14110-revoked-2025",
-            title: "U.S. Executive Order 14110 (Safe, Secure, and Trustworthy AI)",
+            title: "U.S. Executive Order 14110 (Revoked) — Safe, Secure, and Trustworthy AI",
             summary: "Signed on 30 October 2023 to set federal AI safety and governance standards; revoked on 20 January 2025 by Executive Order 14148.",
             body: "Published in the Federal Register on 1 November 2023 (88 FR 75191) after being signed on 30 October 2023. The Federal Register editor note confirms: 'Revoked by: EO 14148, January 20, 2025.' The recorded entry_date reflects the revocation date.",
             entry_date: "2025-01-20",
@@ -413,13 +717,32 @@ fn seed_dataset() -> Vec<SeedEntry> {
         },
         SeedEntry {
             slug: "us-colorado-sb24-205-2024",
-            title: "Colorado SB24-205 (Consumer Protections for Artificial Intelligence)",
-            summary: "State act signed on 17 May 2024 requiring developers and deployers of high-risk AI systems to use reasonable care against algorithmic discrimination.",
-            body: "Approved by the Governor and enacted as Chapter 198 on 17 May 2024. The bill summary establishes disclosure, risk-management, impact-assessment, and consumer notification duties, with exclusive enforcement by the Colorado Attorney General.",
-            entry_date: "2024-05-17",
+            title: "Colorado SB24-205 (Repealed) — Consumer Protections for Artificial Intelligence",
+            summary: "Enacted 17 May 2024 to govern high-risk AI systems; repealed and reenacted by SB26-189 on 14 May 2026.",
+            body: "Originally approved by the Governor and enacted as Chapter 198 on 17 May 2024. The official Colorado General Assembly summary for SB26-189 (signed 14 May 2026) states it 'repeals and reenacts those provisions with new requirements regarding the use of automated decision-making technology in consequential decisions.' Recorded entry_date reflects the repeal date per AI Pulse policy-date rules.",
+            entry_date: "2026-05-14",
             category: Category::Policy,
             sector: None,
-            source_url: "https://leg.colorado.gov/bills/sb24-205",
+            source_url: "https://leg.colorado.gov/bills/sb26-189",
+            source_name: "Colorado General Assembly",
+            policy: Some(SeedPolicy {
+                country: "United States",
+                country_code: "US",
+                status: PolicyStatus::Repealed,
+                instrument_type: "State Act",
+                issuing_body: "Colorado General Assembly",
+            }),
+            model: None,
+        },
+        SeedEntry {
+            slug: "us-colorado-sb26-189-2026",
+            title: "Colorado SB26-189 (Automated Decision-Making Technology)",
+            summary: "State act signed 14 May 2026 repealing and reenacting SB24-205 with new automated decision-making rules; developer documentation and AG rulemaking obligations start 1 January 2027.",
+            body: "Signed by the Governor on 14 May 2026 and recorded as Session Laws Chapter 131 (effective date listed as 05/14/2026; recorded entry_date matches the 'passed' milestone). Operative developer technical-documentation duties and Attorney General rulemaking on post-adverse-outcome disclosures begin 1 January 2027 (2027-01-01). Covers consequential decisions in education, employment, housing, finance, insurance, healthcare, and essential government services, with a 60-day cure period before 1 January 2030.",
+            entry_date: "2026-05-14",
+            category: Category::Policy,
+            sector: None,
+            source_url: "https://leg.colorado.gov/bills/sb26-189",
             source_name: "Colorado General Assembly",
             policy: Some(SeedPolicy {
                 country: "United States",
@@ -488,7 +811,7 @@ fn seed_dataset() -> Vec<SeedEntry> {
             model: None,
         },
 
-        // ── Models (9 major releases) ─────────────────────────────────────────
+        // ── Models (19 major releases) ────────────────────────────────────────
         SeedEntry {
             slug: "openai-gpt-4-2023",
             title: "GPT-4",
@@ -531,8 +854,8 @@ fn seed_dataset() -> Vec<SeedEntry> {
             slug: "anthropic-claude-3-5-sonnet-2024",
             title: "Claude 3.5 Sonnet",
             summary: "Anthropic's first Claude 3.5 model, outperforming Claude 3 Opus at twice the speed with a 200K context window and Artifacts preview.",
-            body: "Published 21 June 2024 on Claude.ai, iOS, Anthropic API, Amazon Bedrock, and Vertex AI at $3 per million input tokens and $15 per million output tokens. Anthropic reported 64% on an internal agentic coding evaluation versus 38% for Claude 3 Opus.",
-            entry_date: "2024-06-21",
+            body: "Launched June 2024 on Claude.ai, iOS, Anthropic API, Amazon Bedrock, and Vertex AI at $3 per million input tokens and $15 per million output tokens. Anthropic reported 64% on an internal agentic coding evaluation versus 38% for Claude 3 Opus. Date note: the official Claude 3 Model Card PDF (assets.claude.com) dates the Claude 3.5 Sonnet addendum 'Update (June 20, 2024)', while the Anthropic newsroom page displays 'Published Jun 21, 2024'.",
+            entry_date: "2024-06-20",
             category: Category::Model,
             sector: None,
             source_url: "https://www.anthropic.com/news/claude-3-5-sonnet",
@@ -625,20 +948,20 @@ fn seed_dataset() -> Vec<SeedEntry> {
         SeedEntry {
             slug: "deepseek-r1-2025",
             title: "DeepSeek-R1",
-            summary: "DeepSeek-AI's reasoning LLM demonstrating self-reflection, verification, and dynamic strategy adaptation incentivized via reinforcement learning.",
-            body: "Submitted as arXiv:2501.12948 on 22 January 2025 (subsequently revised 4 January 2026 and published in Nature vol. 645, pp. 633-638). Shows emergent reasoning patterns on mathematics, coding competitions, and STEM tasks that can also distill into smaller models.",
-            entry_date: "2025-01-22",
+            summary: "DeepSeek-AI's open-source reasoning model trained with large-scale reinforcement learning, matching OpenAI-o1 on math, code, and reasoning under the MIT License.",
+            body: "Released 20 January 2025 on DeepSeek web, app, and API (model=deepseek-reasoner at $0.14 cache-hit / $0.55 cache-miss input and $2.19 output per million tokens) alongside 6 distilled open-source models. The official release announcement specifies: 'Code and models are released under the MIT License: Distill & commercialize freely!' (Companion paper arXiv:2501.12948 was submitted 22 January 2025.)",
+            entry_date: "2025-01-20",
             category: Category::Model,
             sector: None,
-            source_url: "https://arxiv.org/abs/2501.12948",
-            source_name: "arXiv (DeepSeek-AI)",
+            source_url: "https://api-docs.deepseek.com/news/news250120/",
+            source_name: "DeepSeek API Docs",
             policy: None,
             model: Some(SeedModel {
                 company: "DeepSeek-AI",
                 model_family: "DeepSeek-R1",
                 capabilities: "reinforcement-learning reasoning, math, coding, distillation",
-                license: None,
-                release_type: "Reasoning",
+                license: Some("MIT License"),
+                release_type: "Open-weight",
             }),
         },
         SeedEntry {
@@ -658,6 +981,196 @@ fn seed_dataset() -> Vec<SeedEntry> {
                 capabilities: "hybrid reasoning, extended thinking, agentic coding, SWE-bench",
                 license: Some("Proprietary"),
                 release_type: "Flagship",
+            }),
+        },
+        SeedEntry {
+            slug: "google-gemini-2-5-pro-2025",
+            title: "Gemini 2.5 Pro Experimental",
+            summary: "Google DeepMind's first Gemini 2.5 thinking model with a 1 million token context window, debuting at #1 on LMArena.",
+            body: "Released 25 March 2025 in Google AI Studio and the Gemini app. Google reported 18.8% on Humanity's Last Exam without tools and 63.8% on SWE-bench Verified with a custom agent setup, handling text, audio, images, video, and full code repositories.",
+            entry_date: "2025-03-25",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://blog.google/innovation-and-ai/models-and-research/google-deepmind/gemini-model-thinking-updates-march-2025/",
+            source_name: "Google Blog",
+            policy: None,
+            model: Some(SeedModel {
+                company: "Google DeepMind",
+                model_family: "Gemini",
+                capabilities: "thinking, long context, multimodal, coding, reasoning",
+                license: Some("Proprietary"),
+                release_type: "Experimental",
+            }),
+        },
+        SeedEntry {
+            slug: "meta-llama-4-2025",
+            title: "Llama 4 Scout and Llama 4 Maverick",
+            summary: "Meta's first natively multimodal, mixture-of-experts open-weight Llama models, featuring a 10M token context window on Scout.",
+            body: "Released 5 April 2025 on llama.com and Hugging Face. Both models use 17B active parameters: Scout has 16 experts (109B total parameters, 10M context window, fits on a single H100 with Int4 quantization) and Maverick has 128 experts (400B total parameters, 1417 Elo on LMArena). Meta also previewed the 2T-parameter Llama 4 Behemoth teacher model.",
+            entry_date: "2025-04-05",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://ai.meta.com/blog/llama-4-multimodal-intelligence/",
+            source_name: "Meta AI",
+            policy: None,
+            model: Some(SeedModel {
+                company: "Meta",
+                model_family: "Llama",
+                capabilities: "mixture-of-experts, native multimodal, 10M context, multilingual, open weights",
+                license: Some("Open Weights (Llama 4 License)"),
+                release_type: "Open-weight",
+            }),
+        },
+        SeedEntry {
+            slug: "openai-o3-o4-mini-2025",
+            title: "OpenAI o3 and o4-mini",
+            summary: "Reasoning models combining large-scale RL with full agentic tool access and direct visual thinking with images.",
+            body: "Released 16 April 2025 alongside the open-source Codex CLI terminal coding agent (github.com/openai/codex). OpenAI reported o3 makes 20% fewer major errors than o1 and o4-mini achieves 99.5% pass@1 on AIME 2025 with Python.",
+            entry_date: "2025-04-16",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://openai.com/index/introducing-o3-and-o4-mini/",
+            source_name: "OpenAI",
+            policy: None,
+            model: Some(SeedModel {
+                company: "OpenAI",
+                model_family: "o-series",
+                capabilities: "agentic tool use, thinking with images, reasoning, coding, math",
+                license: Some("Proprietary"),
+                release_type: "Reasoning",
+            }),
+        },
+        SeedEntry {
+            slug: "anthropic-claude-4-2025",
+            title: "Claude Opus 4 and Claude Sonnet 4",
+            summary: "Anthropic's hybrid reasoning Claude 4 models introducing extended thinking with tool use, parallel tool execution, and GA Claude Code.",
+            body: "Published 22 May 2025 on the Anthropic API ($15/$75 for Opus 4; $3/$15 for Sonnet 4 per million tokens), Amazon Bedrock, and Vertex AI. Anthropic reported 72.5% (Opus 4) and 72.7% (Sonnet 4) on SWE-bench Verified without parallel test-time compute, plus improved local-file memory and API tools (code execution, MCP connector, Files API).",
+            entry_date: "2025-05-22",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://www.anthropic.com/news/claude-4",
+            source_name: "Anthropic",
+            policy: None,
+            model: Some(SeedModel {
+                company: "Anthropic",
+                model_family: "Claude",
+                capabilities: "hybrid reasoning, extended thinking with tools, agentic coding, memory",
+                license: Some("Proprietary"),
+                release_type: "Flagship",
+            }),
+        },
+        SeedEntry {
+            slug: "deepseek-r1-0528-2025",
+            title: "DeepSeek-R1-0528",
+            summary: "Updated open-weight DeepSeek-R1 reasoning release adding JSON output, function calling, reduced hallucinations, and improved front-end coding.",
+            body: "Released 28 May 2025 with open-source weights on Hugging Face (deepseek-ai/DeepSeek-R1-0528) and drop-in API compatibility.",
+            entry_date: "2025-05-28",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://api-docs.deepseek.com/news/news250528/",
+            source_name: "DeepSeek API Docs",
+            policy: None,
+            model: Some(SeedModel {
+                company: "DeepSeek-AI",
+                model_family: "DeepSeek-R1",
+                capabilities: "reasoning, JSON output, function calling, front-end coding",
+                license: Some("Open-weight"),
+                release_type: "Open-weight",
+            }),
+        },
+        SeedEntry {
+            slug: "openai-gpt-5-2025",
+            title: "GPT-5",
+            summary: "OpenAI's unified system routing between a fast model and deeper reasoning (GPT-5 thinking), with major gains in coding, math, and health.",
+            body: "Released 7 August 2025 across ChatGPT (including GPT-5 pro for Pro subscribers). OpenAI reported 94.6% on AIME 2025 without tools, 74.9% on SWE-bench Verified, 88% on Aider Polyglot, 84.2% on MMMU, and 46.2% on HealthBench Hard.",
+            entry_date: "2025-08-07",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://openai.com/index/introducing-gpt-5/",
+            source_name: "OpenAI",
+            policy: None,
+            model: Some(SeedModel {
+                company: "OpenAI",
+                model_family: "GPT",
+                capabilities: "unified routing, thinking, coding, multimodal, health, tool use",
+                license: Some("Proprietary"),
+                release_type: "Flagship",
+            }),
+        },
+        SeedEntry {
+            slug: "anthropic-claude-sonnet-4-5-2025",
+            title: "Claude Sonnet 4.5",
+            summary: "Anthropic's frontier coding, agentic, and computer-use model released alongside the Claude Agent SDK and Claude Code checkpoints.",
+            body: "Published 29 September 2025 at $3/$15 per million tokens under ASL-3 protections. Anthropic reported 77.2% on SWE-bench Verified (82.0% high compute), 61.4% on OSWorld-Verified, and autonomous focus exceeding 30 hours on multi-step coding tasks.",
+            entry_date: "2025-09-29",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://www.anthropic.com/news/claude-sonnet-4-5",
+            source_name: "Anthropic",
+            policy: None,
+            model: Some(SeedModel {
+                company: "Anthropic",
+                model_family: "Claude",
+                capabilities: "agentic coding, computer use, long-horizon autonomy, Agent SDK",
+                license: Some("Proprietary"),
+                release_type: "Flagship",
+            }),
+        },
+        SeedEntry {
+            slug: "google-gemini-3-2025",
+            title: "Gemini 3 (Gemini 3 Pro)",
+            summary: "Google's Gemini 3 flagship model shipping day-one in Search AI Mode, Gemini app, AI Studio, Vertex AI, and Google Antigravity IDE.",
+            body: "Released 18 November 2025 in preview (with Gemini 3 Deep Think mode following after safety testing). Google reported 1501 Elo on LMArena, 37.5% on Humanity's Last Exam without tools, 91.9% on GPQA Diamond, 81% on MMMU-Pro, and 76.2% on SWE-bench Verified.",
+            entry_date: "2025-11-18",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://blog.google/products-and-platforms/products/gemini/gemini-3/",
+            source_name: "Google Blog",
+            policy: None,
+            model: Some(SeedModel {
+                company: "Google DeepMind",
+                model_family: "Gemini",
+                capabilities: "reasoning, multimodal understanding, agentic coding, long-horizon planning",
+                license: Some("Proprietary"),
+                release_type: "Flagship",
+            }),
+        },
+        SeedEntry {
+            slug: "anthropic-claude-sonnet-4-6-2026",
+            title: "Claude Sonnet 4.6",
+            summary: "Upgraded Sonnet model with a 1M token context window in beta, adaptive thinking, context compaction, and improved computer-use and coding performance.",
+            body: "Published 17 February 2026 as the default model on Free and Pro claude.ai plans at $3/$15 per million tokens. Developers preferred Sonnet 4.6 over Sonnet 4.5 roughly 70% of the time and over Opus 4.5 59% of the time in early Claude Code testing.",
+            entry_date: "2026-02-17",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://www.anthropic.com/news/claude-sonnet-4-6",
+            source_name: "Anthropic",
+            policy: None,
+            model: Some(SeedModel {
+                company: "Anthropic",
+                model_family: "Claude",
+                capabilities: "computer use, 1M context, adaptive thinking, coding, prompt-injection resistance",
+                license: Some("Proprietary"),
+                release_type: "Flagship",
+            }),
+        },
+        SeedEntry {
+            slug: "deepseek-v4-1-flash-1214-2026",
+            title: "DeepSeek-V4.1-Flash-1214",
+            summary: "Open-source DeepSeek agentic release adding parallel tool calls, long-horizon computer use, and coding/infrastructure benchmarks.",
+            body: "Released 14 December 2026 across Web, App, API, Hugging Face, and ModelScope. DeepSeek highlights faster end-to-end task completion via parallel tool calls, background computer-use capabilities, and improvements on DeepSWE v1.1 and Terminal-Bench 4.1.",
+            entry_date: "2026-12-14",
+            category: Category::Model,
+            sector: None,
+            source_url: "https://api-docs.deepseek.com/news/news261214/",
+            source_name: "DeepSeek API Docs",
+            policy: None,
+            model: Some(SeedModel {
+                company: "DeepSeek-AI",
+                model_family: "DeepSeek-V4",
+                capabilities: "computer use agent, parallel tool calls, coding, open weights",
+                license: Some("Open-weight"),
+                release_type: "Open-weight",
             }),
         },
     ]
